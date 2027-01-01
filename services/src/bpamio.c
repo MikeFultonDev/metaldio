@@ -27,6 +27,42 @@
 #include "memdir.h"
 #include "iob.h"
 
+/*
+ * Undo a partially completed bpam_open. If OPEN succeeded the DCB is closed first,
+ * so that the system no longer references it and the caller can DYNFREE the DD.
+ * A DCB that cannot be closed is left allocated, since the system still uses it.
+ */
+static void bpam_open_cleanup(struct ihadcb* PTR32 dcb, struct opencb* PTR32 opencb, struct decb* PTR32 decb, const DBG_Opts* opts)
+{
+  if (dcb && (dcb->dcboflgs & dcbofopn)) {
+    const struct closecb closecb_template = { 1, 0, 0 };
+    struct closecb* PTR32 closecb = MALLOC31(sizeof(struct closecb));
+    if (closecb) {
+      *closecb = closecb_template;
+      closecb->dcb24 = dcb;
+      int rc = CLOSE(closecb);
+      FREE31(closecb);
+      if (rc) {
+        errmsg(opts, "Unable to perform CLOSE after failed OPEN. rc:%d\n", rc);
+      }
+    } else {
+      errmsg(opts, "Unable to obtain storage for CLOSE cb\n");
+    }
+    if (dcb->dcboflgs & dcbofopn) {
+      dcb = NULL;
+    }
+  }
+  if (decb) {
+    FREE24(decb, sizeof(struct decb));
+  }
+  if (opencb) {
+    FREE31(opencb);
+  }
+  if (dcb) {
+    dcb_free(dcb);
+  }
+}
+
 static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
 {
   struct ihadcb* PTR32 dcb;
@@ -64,6 +100,7 @@ static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
   opencb = MALLOC31(sizeof(struct opencb));
   if (!opencb) {
     errmsg(opts, "Unable to obtain storage for OPEN cb\n");
+    bpam_open_cleanup(dcb, NULL, NULL, opts);
     return 4;
   }
   *opencb = opencb_template;
@@ -73,22 +110,26 @@ static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
   rc = OPEN(opencb);
   if (rc) {
     errmsg(opts, "Unable to perform OPEN. rc:%d\n", rc);
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return rc;
   }
 
   if (!dcb->dcbdsgpo) {
     errmsg(opts, "Dataset is not a PDSE.\n");
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return 4;
   }
 
   decb = MALLOC24(sizeof(struct decb));
   if (!decb) {
     errmsg(opts, "Unable to obtain storage for WRITE decb\n");
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return 4;
   }
   block = MALLOC24(dcb->dcbblksi);
   if (!block) {
     errmsg(opts, "Unable to obtain storage for WRITE block\n");
+    bpam_open_cleanup(dcb, opencb, decb, opts);
     return 4;
   }
 
