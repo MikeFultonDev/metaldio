@@ -1,0 +1,27 @@
+#!/bin/env bash
+ME=$(basename $0)
+MYDIR="$(cd "$(dirname "$0")" > /dev/null 2>&1 && pwd -P)"
+cd "${MYDIR}"
+
+#
+# basicleaktest - loops BPAM open/close, member write and openmemdir
+#                 (including on an empty PDS and PDSE) and checks that no
+#                 storage or data set allocation is leaked.
+#                 Optional argument: number of iterations (default 500).
+#
+
+set -e
+PDSE="$(hlq).DIO.LEAK.PDSE"
+EPDS="$(hlq).DIO.LEAK.EPDS"
+EPDSE="$(hlq).DIO.LEAK.EPDSE"
+drm -f "${PDSE}" "${EPDS}" "${EPDSE}" >/dev/null 2>&1 || true
+dtouch -tpdse -rfb -l80 "${PDSE}"
+dtouch -tpds -rfb -l80 "${EPDS}"
+dtouch -tpdse -rfb -l80 "${EPDSE}"
+
+set +e
+# run drm in its own address space so that it sees allocations held by the test
+_BPX_SHAREAS=NO bin/basicleaktest "${PDSE}" "${EPDS}" "${EPDSE}" ${1:-500}
+rc=$?
+drm -f "${PDSE}" "${EPDS}" "${EPDSE}" >/dev/null 2>&1
+exit $rc
