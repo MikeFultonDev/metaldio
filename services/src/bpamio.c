@@ -1114,6 +1114,8 @@ int enq_dataset_member(const char* ds, const char* wmem, const DBG_Opts* opts)
   char* PTR32 qname = ispf_qname("SPFEDIT", opts);
 
   if (!rname || !qname) {
+    free(rname);
+    free(qname);
     return 4;
   }
   int rc = SYEXENQ(qname, rname, strlen(rname));
@@ -1128,6 +1130,8 @@ int deq_dataset_member(const char* ds, const char* wmem, const DBG_Opts* opts)
   char* PTR32 qname = ispf_qname("SPFEDIT", opts);
 
   if (!rname || !qname) {
+    free(rname);
+    free(qname);
     return 4;
   }
   int rc = SYEXDEQ(qname, rname, strlen(rname));
