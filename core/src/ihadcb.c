@@ -33,6 +33,7 @@ struct ihadcb* PTR32 dcb_init(const char* ddname)
 
   if (!dcbe) {
     fprintf(stderr, "Unable to obtain storage for OPEN dcbe\n");
+    FREE24(dcb, sizeof(struct ihadcb));
     return NULL;
   }
 
@@ -47,6 +48,7 @@ struct ihadcb* PTR32 dcb_init(const char* ddname)
     size_t ddname_len = strlen(ddname);
     if (ddname_len > 8 || ddname_len == 0) {
       fprintf(stderr, "Invalid ddname passed in of length: %u. Length must be from 1 to 8 characters\n", ddname_len);
+      dcb_free(dcb);
       return NULL;
     }
     memset(&dcb->dcbddnam, ' ', sizeof(dcb->dcbddnam));
@@ -68,6 +70,14 @@ struct ihadcb* PTR32 dcb_init(const char* ddname)
 
 void dcb_free(struct ihadcb* PTR32 dcb)
 {
+  if (!dcb) {
+    return;
+  }
+  /* release the DCBE obtained by dcb_init (only if it still looks like one) */
+  struct dcbe* PTR32 dcbe = dcb->dcbdcbe;
+  if (dcbe && !memcmp(dcbe->dcbe_hdr, dcbe_template.dcbe_hdr, sizeof(dcbe->dcbe_hdr))) {
+    FREE31(dcbe);
+  }
   FREE24(dcb, sizeof(struct ihadcb));
 }
 
