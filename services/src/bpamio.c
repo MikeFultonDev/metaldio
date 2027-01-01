@@ -910,7 +910,18 @@ int close_pds(FM_BPAMHandle* bh, const DBG_Opts* opts)
     FREE24(bh->block, bh->block_size);
     FREE24(bh->decb, sizeof(struct decb));
     FREE31(bh->opencb);
-    dcb_free(bh->dcb);
+    if (bh->dcb->dcboflgs & dcbofopn) {
+      /*
+       * The DCB is still open: the system still references it and the data set
+       * cannot be unallocated while it is open, so leave both in place.
+       */
+      errmsg(opts, "DCB for DD:%s is still open - DD left allocated\n", bh->ddname);
+    } else {
+      dcb_free(bh->dcb);
+      if (ddfree(&dd, opts)) {
+        errmsg(opts, "DYNFREE (UNFREE) failed for DD:%s - dataset may remain allocated\n", bh->ddname);
+      }
+    }
     free(bh);
     return rc;
   }
