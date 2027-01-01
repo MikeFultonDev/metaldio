@@ -236,13 +236,23 @@ static struct mstat* smde_to_mstat(const struct smde* PTR32 smde, struct mstat* 
   return mstat;
 }
 
-static struct mstat* desp_to_mstats(const struct desp* PTR32 desp, const DBG_Opts* opts, size_t* tot_members)
+static void free_mstat(struct mstat* mstat, size_t entries);
+
+/*
+ * Convert the DESB chain from DESERV GET_ALL into an array of mstat entries.
+ * On success returns 0 and sets *mstat_out (NULL if there are no entries) and *tot_members.
+ * On failure returns non-zero and nothing is left allocated.
+ */
+static int desp_to_mstats(const struct desp* PTR32 desp, const DBG_Opts* opts, struct mstat** mstat_out, size_t* tot_members)
 {
   /*
    * Allocate array of mstat entries for all names coming from the Directory Entry Services
    * Zero out all the fields on allocation.
    */
   size_t entries = 0;
+
+  *mstat_out = NULL;
+  *tot_members = 0;
 
   struct desb* PTR32 cur_desb = desp->desp_area_ptr;
   while (cur_desb) {
@@ -251,11 +261,14 @@ static struct mstat* desp_to_mstats(const struct desp* PTR32 desp, const DBG_Opt
     cur_desb = cur_desb->desb_next;
   }
 
+  if (entries == 0) {
+    return 0;
+  }
+
   struct mstat* mstat = calloc(entries, sizeof(struct mstat));
   if (!mstat) {
-    return NULL;
+    return 4;
   }
-  *tot_members = entries;
 
   /*
    * Walk through the nodes and populate corresponding entries with the information
@@ -275,14 +288,18 @@ static struct mstat* desp_to_mstats(const struct desp* PTR32 desp, const DBG_Opt
     struct smde* PTR32 smde = (struct smde* PTR32) (cur_desb->desb_data);
     for (i=0; i<sub_members; ++i) {
       if (!smde_to_mstat(smde, &mstat[entry], opts)) {
-        return NULL;
+        free_mstat(mstat, entries);
+        free(mstat);
+        return 4;
       }
       smde = (struct smde* PTR32) (((char*) smde) + smde->smde_len);
       ++entry;
     }
     cur_desb = cur_desb->desb_next;
   }
-  return mstat;
+  *mstat_out = mstat;
+  *tot_members = entries;
+  return 0;
 }
 
 /*
@@ -405,10 +422,27 @@ static void free_mstat(struct mstat* mstat, size_t entries)
   }
 }
 
+/*
+ * Build a MEMDIR from de_mstat, taking ownership of de_mstat (it is always freed).
+ * de_members may be 0, giving an empty MEMDIR.
+ */
 static MEMDIR* mstat_to_mdir(struct mstat* de_mstat, size_t de_members, int sort_time, int sort_reverse, const DBG_Opts* opts)
 {
-  if (de_members == 0) {
+  size_t entries = de_members;
+  struct MEMDIR_Internal* mdi = malloc(sizeof(struct MEMDIR_Internal) + (entries*sizeof(struct mstat)));
+  if (!mdi) {
+    if (de_mstat) {
+      free_mstat(de_mstat, de_members);
+      free(de_mstat);
+    }
     return NULL;
+  }
+  mdi->version = 0;
+  if (entries == 0) {
+    mdi->entries = 0;
+    mdi->cur = 0;
+    free(de_mstat);
+    return (MEMDIR*) mdi;
   }
 
   /*
@@ -416,11 +450,6 @@ static MEMDIR* mstat_to_mdir(struct mstat* de_mstat, size_t de_members, int sort
    */
   qsort(de_mstat, de_members, sizeof(struct mstat), cmp_mem_primary_alias);
 
-  size_t entries = de_members;
-  struct MEMDIR_Internal* mdi = malloc(sizeof(struct MEMDIR_Internal) + (entries*sizeof(struct mstat)));
-  if (!mdi) {
-    return NULL;
-  }
   mdi->entries = entries;
   mdi->cur = 0;
   struct mstat* mdir_mstat = mdi->head;
@@ -488,18 +517,23 @@ static MEMDIR* mstat_to_mdir(struct mstat* de_mstat, size_t de_members, int sort
 MEMDIR* openmemdir(const char* dataset, int sort_time, int sort_reverse, const DBG_Opts* opts)
 {
   FM_BPAMHandle* bh;
-  size_t de_members;
+  size_t de_members = 0;
+  struct mstat* de_mstat = NULL;
+  MEMDIR* memdir = NULL;
+
   if (!(bh = open_pds_for_read(dataset, opts))) {
     return NULL;
   }
 
   struct desp* PTR32 desp = get_desp_all(bh, opts);
-  if (desp == NULL) {
-    return NULL;
+  if (desp) {
+    if (!desp_to_mstats(desp, opts, &de_mstat, &de_members)) {
+      memdir = mstat_to_mdir(de_mstat, de_members, sort_time, sort_reverse, opts);
+    } else {
+      errmsg(opts, "Unable to obtain member information for %s\n", dataset);
+    }
+    free_desp_all(desp, opts);
   }
-  struct mstat* de_mstat = desp_to_mstats(desp, opts, &de_members);
-
-  MEMDIR* memdir = mstat_to_mdir(de_mstat, de_members, sort_time, sort_reverse, opts);
 
   close_pds(bh, opts);
 

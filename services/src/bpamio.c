@@ -471,14 +471,44 @@ ssize_t read_record(FM_BPAMHandle* bh, size_t max_rec_len, char* rec, const DBG_
 
 const struct desp desp_template = { { { "IGWDESP ", sizeof(struct desp), 1, 0 } } };
 const struct decb decb_template = { 0, 0x8080 };
+
+/*
+ * Release the DESB buffer chain that DESERV GET_ALL obtained. STORAGE RELEASE (FREE24)
+ * releases storage regardless of where it is located.
+ */
+static void free_desp_all_buffers(struct desp* PTR32 desp, const DBG_Opts* opts)
+{
+  struct desb* PTR32 desb = desp->desp_area_ptr;
+  while (desb) {
+    struct desb* PTR32 next = desb->desb_next;
+    if (desb->desb_subpool == 0) {
+      FREE24(desb, desb->desb_len);
+    } else {
+      errmsg(opts, "DESB buffer %p in unexpected subpool %d not released\n", desb, desb->desb_subpool);
+    }
+    desb = next;
+  }
+  desp->desp_area_ptr = NULL;
+}
+
+void free_desp_all(struct desp* PTR32 desp, const DBG_Opts* opts)
+{
+  if (!desp) {
+    return;
+  }
+  free_desp_all_buffers(desp, opts);
+  free(desp);
+}
+
+/*
+ * DESERV GET_ALL with AREAPTR: DESERV obtains the chain of DESB buffers itself and
+ * returns the address of the first one in desp_area_ptr. Release it with free_desp_all.
+ * For a PDS/PDSE with no members a DESP with no buffers (desp_area_ptr NULL) is returned.
+ * Returns NULL on error.
+ */
 struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
 {
   struct desp* PTR32 desp;
-  struct desl* PTR32 desl;
-  struct desl_name* PTR32 desl_name;
-  struct desb* PTR32 desb;
-  struct decb* PTR32 decb;
-  struct smde* PTR32 smde;
   int rc;
 
   desp = MALLOC31(sizeof(struct desp));
@@ -488,7 +518,7 @@ struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
   }
 
   /*
-   * DESERV GET_ALL BYPASS_LLA LIBTYPE DCB CONN_INTENT NONE EXT_ATTR NAME_LIST AREA
+   * DESERV GET_ALL BYPASS_LLA LIBTYPE DCB CONN_INTENT NONE EXT_ATTR AREAPTR
    */
   *desp = desp_template;
   desp->desp_func = desp_func_get_all;
@@ -500,22 +530,21 @@ struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
   /* setup DCB */
   desp->desp_dcb_ptr = bh->dcb;
 
-  /* setup DESERV area */
-  int desb_len = sizeof(struct desb);
-  desb = MALLOC31(desb_len);
-  if (!desb) {
-    errmsg(opts, "Unable to obtain storage for DESB area\n");
-    return NULL;
-  }
-
-  desp->desp_area_ptr = desb;
-  desp->desp_area2 = desb_len;
+  /* DESERV obtains the buffers (subpool 0) and stores their address in desp_area_ptr */
+  desp->desp_area_ptr = NULL;
+  desp->desp_area2 = 0;
   desp->desp_areaptr_ptr = &desp->desp_area_ptr;
 
   /* call DESERV and get extended attributes */
   rc = DESERV(desp);
   if (rc) {
+    if (((rc >> 8) & 0xFFFF) == desrs_directory_empty) {
+      debug(opts, "DESERV GET_ALL: directory is empty\n");
+      free_desp_all_buffers(desp, opts);
+      return desp;
+    }
     errmsg(opts, "Unable to PERFORM DESERV GET_ALL. rc:0x%x\n", rc);
+    free_desp_all(desp, opts);
     return NULL;
   }
 
