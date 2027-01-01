@@ -55,6 +55,9 @@
    * openmemdir: given a dataset, and how to sort (defaults to name, but 'time' can be specified), and
    *             whether to sort in reverse or not, return a sorted list of member name entries, 
    *             or NULL if an error occurred.
+   *             A PDS or PDSE with no members returns a valid, empty MEMDIR (readmemdir returns
+   *             NULL on the first call), so an empty data set can be told apart from an error.
+   *             Call closememdir on every non-NULL MEMDIR returned.
    */
   MEMDIR* openmemdir(const char* dataset, int sort_time, int sort_reverse, const DBG_Opts* opts);
 

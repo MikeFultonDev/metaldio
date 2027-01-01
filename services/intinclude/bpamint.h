@@ -21,6 +21,7 @@
   struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts);
   struct desp* PTR32 find_desp(FM_BPAMHandle* bh, const char* memname, const DBG_Opts* opts);
   void free_desp(struct desp* PTR32, const DBG_Opts* opts);
+  void free_desp_all(struct desp* PTR32, const DBG_Opts* opts);
   int write_member_dir_entry(const struct mstat* mstat, FM_BPAMHandle* bh, const DBG_Opts* opts);
 
 #endif

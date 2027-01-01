@@ -27,6 +27,42 @@
 #include "memdir.h"
 #include "iob.h"
 
+/*
+ * Undo a partially completed bpam_open. If OPEN succeeded the DCB is closed first,
+ * so that the system no longer references it and the caller can DYNFREE the DD.
+ * A DCB that cannot be closed is left allocated, since the system still uses it.
+ */
+static void bpam_open_cleanup(struct ihadcb* PTR32 dcb, struct opencb* PTR32 opencb, struct decb* PTR32 decb, const DBG_Opts* opts)
+{
+  if (dcb && (dcb->dcboflgs & dcbofopn)) {
+    const struct closecb closecb_template = { 1, 0, 0 };
+    struct closecb* PTR32 closecb = MALLOC31(sizeof(struct closecb));
+    if (closecb) {
+      *closecb = closecb_template;
+      closecb->dcb24 = dcb;
+      int rc = CLOSE(closecb);
+      FREE31(closecb);
+      if (rc) {
+        errmsg(opts, "Unable to perform CLOSE after failed OPEN. rc:%d\n", rc);
+      }
+    } else {
+      errmsg(opts, "Unable to obtain storage for CLOSE cb\n");
+    }
+    if (dcb->dcboflgs & dcbofopn) {
+      dcb = NULL;
+    }
+  }
+  if (decb) {
+    FREE24(decb, sizeof(struct decb));
+  }
+  if (opencb) {
+    FREE31(opencb);
+  }
+  if (dcb) {
+    dcb_free(dcb);
+  }
+}
+
 static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
 {
   struct ihadcb* PTR32 dcb;
@@ -64,6 +100,7 @@ static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
   opencb = MALLOC31(sizeof(struct opencb));
   if (!opencb) {
     errmsg(opts, "Unable to obtain storage for OPEN cb\n");
+    bpam_open_cleanup(dcb, NULL, NULL, opts);
     return 4;
   }
   *opencb = opencb_template;
@@ -73,22 +110,26 @@ static int bpam_open(FM_BPAMHandle* handle, int mode, const DBG_Opts* opts)
   rc = OPEN(opencb);
   if (rc) {
     errmsg(opts, "Unable to perform OPEN. rc:%d\n", rc);
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return rc;
   }
 
   if (!dcb->dcbdsgpo) {
     errmsg(opts, "Dataset is not a PDSE.\n");
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return 4;
   }
 
   decb = MALLOC24(sizeof(struct decb));
   if (!decb) {
     errmsg(opts, "Unable to obtain storage for WRITE decb\n");
+    bpam_open_cleanup(dcb, opencb, NULL, opts);
     return 4;
   }
   block = MALLOC24(dcb->dcbblksi);
   if (!block) {
     errmsg(opts, "Unable to obtain storage for WRITE block\n");
+    bpam_open_cleanup(dcb, opencb, decb, opts);
     return 4;
   }
 
@@ -471,14 +512,44 @@ ssize_t read_record(FM_BPAMHandle* bh, size_t max_rec_len, char* rec, const DBG_
 
 const struct desp desp_template = { { { "IGWDESP ", sizeof(struct desp), 1, 0 } } };
 const struct decb decb_template = { 0, 0x8080 };
+
+/*
+ * Release the DESB buffer chain that DESERV GET_ALL obtained. STORAGE RELEASE (FREE24)
+ * releases storage regardless of where it is located.
+ */
+static void free_desp_all_buffers(struct desp* PTR32 desp, const DBG_Opts* opts)
+{
+  struct desb* PTR32 desb = desp->desp_area_ptr;
+  while (desb) {
+    struct desb* PTR32 next = desb->desb_next;
+    if (desb->desb_subpool == 0) {
+      FREE24(desb, desb->desb_len);
+    } else {
+      errmsg(opts, "DESB buffer %p in unexpected subpool %d not released\n", desb, desb->desb_subpool);
+    }
+    desb = next;
+  }
+  desp->desp_area_ptr = NULL;
+}
+
+void free_desp_all(struct desp* PTR32 desp, const DBG_Opts* opts)
+{
+  if (!desp) {
+    return;
+  }
+  free_desp_all_buffers(desp, opts);
+  free(desp);
+}
+
+/*
+ * DESERV GET_ALL with AREAPTR: DESERV obtains the chain of DESB buffers itself and
+ * returns the address of the first one in desp_area_ptr. Release it with free_desp_all.
+ * For a PDS/PDSE with no members a DESP with no buffers (desp_area_ptr NULL) is returned.
+ * Returns NULL on error.
+ */
 struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
 {
   struct desp* PTR32 desp;
-  struct desl* PTR32 desl;
-  struct desl_name* PTR32 desl_name;
-  struct desb* PTR32 desb;
-  struct decb* PTR32 decb;
-  struct smde* PTR32 smde;
   int rc;
 
   desp = MALLOC31(sizeof(struct desp));
@@ -488,7 +559,7 @@ struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
   }
 
   /*
-   * DESERV GET_ALL BYPASS_LLA LIBTYPE DCB CONN_INTENT NONE EXT_ATTR NAME_LIST AREA
+   * DESERV GET_ALL BYPASS_LLA LIBTYPE DCB CONN_INTENT NONE EXT_ATTR AREAPTR
    */
   *desp = desp_template;
   desp->desp_func = desp_func_get_all;
@@ -500,22 +571,21 @@ struct desp* PTR32 get_desp_all(const FM_BPAMHandle* bh, const DBG_Opts* opts)
   /* setup DCB */
   desp->desp_dcb_ptr = bh->dcb;
 
-  /* setup DESERV area */
-  int desb_len = sizeof(struct desb);
-  desb = MALLOC31(desb_len);
-  if (!desb) {
-    errmsg(opts, "Unable to obtain storage for DESB area\n");
-    return NULL;
-  }
-
-  desp->desp_area_ptr = desb;
-  desp->desp_area2 = desb_len;
+  /* DESERV obtains the buffers (subpool 0) and stores their address in desp_area_ptr */
+  desp->desp_area_ptr = NULL;
+  desp->desp_area2 = 0;
   desp->desp_areaptr_ptr = &desp->desp_area_ptr;
 
   /* call DESERV and get extended attributes */
   rc = DESERV(desp);
   if (rc) {
+    if (((rc >> 8) & 0xFFFF) == desrs_directory_empty) {
+      debug(opts, "DESERV GET_ALL: directory is empty\n");
+      free_desp_all_buffers(desp, opts);
+      return desp;
+    }
     errmsg(opts, "Unable to PERFORM DESERV GET_ALL. rc:0x%x\n", rc);
+    free_desp_all(desp, opts);
     return NULL;
   }
 
@@ -861,19 +931,47 @@ int close_pds(FM_BPAMHandle* bh, const DBG_Opts* opts)
   closecb = MALLOC31(sizeof(struct closecb));
   if (!closecb) {
     errmsg(opts, "Unable to obtain storage for CLOSE cb\n");
+    FREE24(bh->block, bh->block_size); /* release DCB, DECB and Block before freeing handle */
+    FREE24(bh->decb, sizeof(struct decb));
+    FREE31(bh->opencb);
+    dcb_free(bh->dcb);
+    ddfree(&dd, opts);
+    free(bh);
     return 4;
   }
   *closecb = closecb_template;
   closecb->dcb24 = bh->dcb;
 
   rc = CLOSE(closecb);
+  FREE31(closecb); /* not needed after CLOSE returns; free on every path */
+
   if (rc) {
     errmsg(opts, "Unable to perform CLOSE. rc:%d\n", rc);
+    /* release DCB, DECB and Block before freeing handle */
+    FREE24(bh->block, bh->block_size);
+    FREE24(bh->decb, sizeof(struct decb));
+    FREE31(bh->opencb);
+    if (bh->dcb->dcboflgs & dcbofopn) {
+      /*
+       * The DCB is still open: the system still references it and the data set
+       * cannot be unallocated while it is open, so leave both in place.
+       */
+      errmsg(opts, "DCB for DD:%s is still open - DD left allocated\n", bh->ddname);
+    } else {
+      dcb_free(bh->dcb);
+      if (ddfree(&dd, opts)) {
+        errmsg(opts, "DYNFREE (UNFREE) failed for DD:%s - dataset may remain allocated\n", bh->ddname);
+      }
+    }
+    free(bh);
     return rc;
   }
 
-  rc = ddfree(&dd);
-  debug(opts, "Free DD:%s\n", bh->ddname);
+  rc = ddfree(&dd, opts);
+  if (rc) {
+    errmsg(opts, "DYNFREE (UNFREE) failed for DD:%s rc:%d - dataset may remain allocated\n",
+           bh->ddname, rc);
+  }
 
   free(bh);
 
@@ -947,7 +1045,15 @@ struct desp* PTR32 find_desp(FM_BPAMHandle* bh, const char* memname, const DBG_O
   /* call DESERV and get extended attributes */
   int rc = DESERV(desp);
   if (rc) {
-    errmsg(opts, "Unable to PERFORM DESERV. rc:0x%x\n", rc);
+    /*
+     * Suppress the error only when the member was simply not found
+     * (desl_code_notfound).  Any other failure (invalid control blocks,
+     * storage problems, I/O errors, etc.) is always reported.
+     */
+    if (desp->desp_name_list_ptr->desl_code != desl_code_notfound) {
+      errmsg(opts, "Unable to PERFORM DESERV. rc:0x%x rsn:0x%x\n", rc,
+             desp->desp_name_list_ptr->desl_errcode);
+    }
     return NULL;
   }
 
@@ -1008,6 +1114,8 @@ int enq_dataset_member(const char* ds, const char* wmem, const DBG_Opts* opts)
   char* PTR32 qname = ispf_qname("SPFEDIT", opts);
 
   if (!rname || !qname) {
+    free(rname);
+    free(qname);
     return 4;
   }
   int rc = SYEXENQ(qname, rname, strlen(rname));
@@ -1022,6 +1130,8 @@ int deq_dataset_member(const char* ds, const char* wmem, const DBG_Opts* opts)
   char* PTR32 qname = ispf_qname("SPFEDIT", opts);
 
   if (!rname || !qname) {
+    free(rname);
+    free(qname);
     return 4;
   }
   int rc = SYEXDEQ(qname, rname, strlen(rname));
@@ -1032,7 +1142,9 @@ int deq_dataset_member(const char* ds, const char* wmem, const DBG_Opts* opts)
 
 record_format_t record_format(const FM_BPAMHandle* bh, const DBG_Opts* opts)
 {
-  if ((bh->dcb->dcbexlst.dcbrecfm & dcbrecf) && (bh->dcb->dcbexlst.dcbrecfm & dcbrecbr)) {
+  if ((bh->dcb->dcbexlst.dcbrecfm & dcbrecu) == dcbrecu) {
+    return RECORD_FORMAT_U;
+  } else if ((bh->dcb->dcbexlst.dcbrecfm & dcbrecf) && (bh->dcb->dcbexlst.dcbrecfm & dcbrecbr)) {
     return RECORD_FORMAT_FB;
   } else if (bh->dcb->dcbexlst.dcbrecfm & dcbrecf) {
     return RECORD_FORMAT_F;
@@ -1040,8 +1152,6 @@ record_format_t record_format(const FM_BPAMHandle* bh, const DBG_Opts* opts)
     return RECORD_FORMAT_VB;
   } else if (bh->dcb->dcbexlst.dcbrecfm & dcbrecv) {
     return RECORD_FORMAT_V;
-  } else if (bh->dcb->dcbexlst.dcbrecfm & dcbrecu) {
-    return RECORD_FORMAT_U;
   }
   return RECORD_FORMAT_UNKNOWN;
 }
